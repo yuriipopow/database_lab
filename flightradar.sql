@@ -1,17 +1,13 @@
-CREATE DATABASE IF NOT EXISTS flightradar;
+-- =============================================
+-- 1. СТВОРЕННЯ БАЗИ ДАНИХ ТА ОЧИЩЕННЯ
+-- =============================================
+DROP DATABASE IF EXISTS flightradar;
+CREATE DATABASE flightradar;
 USE flightradar;
 
-DROP TABLE IF EXISTS flight_positions;
-DROP TABLE IF EXISTS flight_history;
-DROP TABLE IF EXISTS flight_crew;
-DROP TABLE IF EXISTS flights;
-DROP TABLE IF EXISTS routes;
-DROP TABLE IF EXISTS pilots;
-DROP TABLE IF EXISTS aircrafts;
-DROP TABLE IF EXISTS aircraft_types;
-DROP TABLE IF EXISTS airlines;
-DROP TABLE IF EXISTS airports;
-
+-- =============================================
+-- 2. СТВОРЕННЯ ОСНОВНИХ ТАБЛИЦЬ
+-- =============================================
 
 CREATE TABLE aircraft_types (
     type_id INT AUTO_INCREMENT PRIMARY KEY,
@@ -127,7 +123,189 @@ CREATE TABLE flight_positions (
 CREATE INDEX idx_position_flight ON flight_positions (flight_id);
 CREATE INDEX idx_position_aircraft ON flight_positions (aircraft_id);
 
+-- =============================================
+-- 3. НОВІ ТАБЛИЦІ (ДЛЯ ЛАБОРАТОРНОЇ РОБОТИ)
+-- =============================================
 
+-- Таблиця для журналу видалень (Аудит)
+CREATE TABLE audit_log (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    table_name VARCHAR(50),
+    deleted_id INT,
+    deleted_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Таблиця обслуговування (Зв'язок 1:M без фізичного FK)
+CREATE TABLE maintenance_logs (
+    log_id INT AUTO_INCREMENT PRIMARY KEY,
+    aircraft_id INT NOT NULL, -- Немає FOREIGN KEY constraint
+    log_code VARCHAR(20),     -- Формат XX-DDD-DD
+    description TEXT,
+    log_date DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+-- =============================================
+-- 4. ТРИГЕРИ
+-- =============================================
+DELIMITER //
+
+-- Тригер 1: Імітація FK для maintenance_logs
+-- Перевіряє, чи існує літак перед вставкою запису про ремонт
+CREATE TRIGGER trg_check_aircraft_exists
+BEFORE INSERT ON maintenance_logs
+FOR EACH ROW
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM aircrafts WHERE aircraft_id = NEW.aircraft_id) THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'Error: Linked Aircraft ID does not exist in aircrafts table.';
+    END IF;
+END //
+
+-- Тригер 2: Перевірка формату log_code
+-- Формат: 2 літери - 3 цифри - 2 цифри (напр. AB-123-12)
+CREATE TRIGGER trg_validate_log_code
+BEFORE INSERT ON maintenance_logs
+FOR EACH ROW
+BEGIN
+    IF NOT (NEW.log_code REGEXP '^[A-Z]{2}-[0-9]{3}-[0-9]{2}$') THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'Format Error: Code must be XX-DDD-DD (e.g., AB-123-12)';
+    END IF;
+END //
+
+-- Тригер 3: Логування видалення пілотів
+CREATE TRIGGER trg_audit_pilot_delete
+AFTER DELETE ON pilots
+FOR EACH ROW
+BEGIN
+    INSERT INTO audit_log (table_name, deleted_id)
+    VALUES ('pilots', OLD.pilot_id);
+END //
+
+DELIMITER ;
+
+-- =============================================
+-- 5. ФУНКЦІЇ ТА ПРОЦЕДУРИ
+-- =============================================
+DELIMITER //
+
+-- Функція: Середня тривалість польоту
+CREATE FUNCTION func_avg_flight_duration()
+RETURNS DECIMAL(10,2)
+DETERMINISTIC
+BEGIN
+    DECLARE avg_val DECIMAL(10,2);
+    SELECT AVG(flight_duration_min) INTO avg_val FROM flight_history;
+    RETURN avg_val;
+END //
+
+-- Процедура: Виклик функції через SELECT
+CREATE PROCEDURE sp_show_avg_duration()
+BEGIN
+    SELECT func_avg_flight_duration() AS average_duration;
+END //
+
+-- Процедура: Параметризована вставка пілота
+CREATE PROCEDURE sp_add_pilot(
+    IN p_name VARCHAR(50),
+    IN p_license VARCHAR(20),
+    IN p_exp INT,
+    OUT p_new_id INT
+)
+BEGIN
+    INSERT INTO pilots (name, license_number, experience_years)
+    VALUES (p_name, p_license, p_exp);
+    SET p_new_id = LAST_INSERT_ID();
+END //
+
+-- Процедура: Пакетна вставка 10 пілотів "Noname"
+CREATE PROCEDURE sp_insert_batch_pilots()
+BEGIN
+    DECLARE i INT DEFAULT 1;
+    WHILE i <= 10 DO
+        INSERT INTO pilots (name, license_number, experience_years)
+        VALUES (CONCAT('Noname', i), CONCAT('TMP', i), 0);
+        SET i = i + 1;
+    END WHILE;
+END //
+
+-- Процедура: M:M вставка (Призначити пілота на рейс за іменами)
+CREATE PROCEDURE sp_assign_crew_by_names(
+    IN p_flight_number VARCHAR(10),
+    IN p_pilot_name VARCHAR(50),
+    IN p_role ENUM('captain', 'co-pilot')
+)
+BEGIN
+    DECLARE v_flight_id INT;
+    DECLARE v_pilot_id INT;
+
+    SELECT flight_id INTO v_flight_id FROM flights WHERE flight_number = p_flight_number LIMIT 1;
+    SELECT pilot_id INTO v_pilot_id FROM pilots WHERE name = p_pilot_name LIMIT 1;
+
+    IF v_flight_id IS NULL OR v_pilot_id IS NULL THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Flight or Pilot not found';
+    ELSE
+        INSERT INTO flight_crew (flight_id, pilot_id, role) VALUES (v_flight_id, v_pilot_id, p_role);
+    END IF;
+END //
+
+-- Процедура з КУРСОРОМ: Динамічне створення таблиць та копіювання даних
+CREATE PROCEDURE sp_distribute_flights_dynamic()
+BEGIN
+    DECLARE done INT DEFAULT 0;
+    DECLARE cur_flight_id INT;
+    DECLARE cur_number VARCHAR(10);
+    DECLARE ts VARCHAR(20);
+    DECLARE table1_name VARCHAR(64);
+    DECLARE table2_name VARCHAR(64);
+    DECLARE target_table VARCHAR(64);
+
+    -- Курсор
+    DECLARE cur CURSOR FOR SELECT flight_id, flight_number FROM flights;
+    DECLARE CONTINUE HANDLER FOR NOT FOUND SET done = 1;
+
+    -- Генеруємо імена таблиць зі штампом часу
+    SET ts = DATE_FORMAT(NOW(), '%Y%m%d_%H%i%s');
+    SET table1_name = CONCAT('flights_bak_A_', ts);
+    SET table2_name = CONCAT('flights_bak_B_', ts);
+
+    -- Динамічне створення таблиць
+    SET @sql1 = CONCAT('CREATE TABLE ', table1_name, ' LIKE flights');
+    PREPARE stmt1 FROM @sql1; EXECUTE stmt1; DEALLOCATE PREPARE stmt1;
+
+    SET @sql2 = CONCAT('CREATE TABLE ', table2_name, ' LIKE flights');
+    PREPARE stmt2 FROM @sql2; EXECUTE stmt2; DEALLOCATE PREPARE stmt2;
+
+    OPEN cur;
+    read_loop: LOOP
+        FETCH cur INTO cur_flight_id, cur_number;
+        IF done THEN LEAVE read_loop; END IF;
+
+        -- Випадковий вибір таблиці A або B
+        IF RAND() > 0.5 THEN
+            SET target_table = table1_name;
+        ELSE
+            SET target_table = table2_name;
+        END IF;
+
+        -- Вставка даних
+        SET @insert_sql = CONCAT('INSERT INTO ', target_table, ' SELECT * FROM flights WHERE flight_id = ', cur_flight_id);
+        PREPARE stmt_ins FROM @insert_sql;
+        EXECUTE stmt_ins;
+        DEALLOCATE PREPARE stmt_ins;
+
+    END LOOP;
+    CLOSE cur;
+
+    -- Повертаємо назви створених таблиць
+    SELECT table1_name, table2_name;
+END //
+
+DELIMITER ;
+
+-- =============================================
+-- 6. НАПОВНЕННЯ ТЕСТОВИМИ ДАНИМИ
+-- =============================================
 
 INSERT INTO aircraft_types (manufacturer, model, capacity, range_km) VALUES
 ('Airbus', 'A320', 180, 6100),
